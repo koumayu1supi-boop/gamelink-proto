@@ -1,13 +1,19 @@
+/* ========== 設定（Firebaseを使うならここを埋める） ========== */
+const FIREBASE_CONFIG = {
+  // 下記を Firebase コンソール > プロジェクト設定 > SDK設定 からコピペ
+  apiKey: "",
+  authDomain: "",
+  projectId: "",
+};
+// ===============================================================
+
 /* ====== 状態（LocalStorage） ====== */
-const LS_KEY = 'gamelink_state_v1';
-const defaultState = { currentUser:'', posts:[], talkRequests:[], matches:[] };
+const LS_KEY = 'gamelink_state_v2';
+const defaultState = { currentUser:'', posts:[], talkRequests:[], matches:[], space:'public', cloud:false };
 let state = load();
 
 function clone(o){ return JSON.parse(JSON.stringify(o)); }
-function load(){
-  try { return JSON.parse(localStorage.getItem(LS_KEY)) || clone(defaultState); }
-  catch(e){ return clone(defaultState); }
-}
+function load(){ try { return JSON.parse(localStorage.getItem(LS_KEY)) || clone(defaultState); } catch(e){ return clone(defaultState); } }
 function save(){ localStorage.setItem(LS_KEY, JSON.stringify(state)); }
 
 /* ====== 便利関数 ====== */
@@ -26,18 +32,16 @@ function h(tag, attrs={}, ...kids){
 function uid(){ return 'p'+Math.random().toString(36).slice(2,9); }
 function avatar(name){ return h('div',{class:'avatar'}, (name||'?').slice(0,2).toUpperCase()); }
 function timeAgo(ts){
-  const d=Date.now()-ts, m=Math.floor(d/60000), h=Math.floor(m/60), day=Math.floor(h/24);
-  return day>0?`${day}日前`:h>0?`${h}時間前`:m>0?`${m}分前`:'たった今';
+  const d=Date.now() - (ts || 0), m=Math.floor(d/60000), h=Math.floor(m/60), day=Math.floor(h/24);
+  return !ts ? '' : day>0?`${day}日前`:h>0?`${h}時間前`:m>0?`${m}分前`:'たった今';
 }
 function needUser(){
   if(!state.currentUser){
-    alert('まずユーザー名を保存してください');
-    $('#usernameInput').focus();
-    return true;
+    setUser('匿名-' + Math.random().toString(36).slice(2,6));
+    alert('ユーザー名が未設定だったため、仮の名前「' + state.currentUser + '」で投稿します（右上から後で変更OK）');
   }
   return false;
 }
-function isFormTarget(el){ return !!(el.closest && el.closest('input,textarea,select,button,dialog')); }
 
 /* ===== メディアURLの分類（直リンク or YouTube 埋め込み） ===== */
 function classifyMedia(raw) {
@@ -45,123 +49,192 @@ function classifyMedia(raw) {
     const u = new URL(raw, location.href);
     const host = u.hostname.toLowerCase();
     const path = u.pathname.toLowerCase();
-
-    // 直リンク動画（mp4/webm/ogg）
     if (/\.(mp4|webm|ogg|ogv)(\?.*)?$/.test(path)) {
-      if (location.protocol === 'https:' && u.protocol === 'http:') {
-        return { type: 'blocked', reason: 'mixed', href: u.href };
-      }
-      return { type: 'file', href: u.href };
+      if (location.protocol === 'https:' && u.protocol === 'http:') return { type:'blocked', reason:'mixed', href:u.href };
+      return { type:'file', href:u.href };
     }
-
-    // YouTube（watch / youtu.be / shorts を embed に変換）
     const isYt = /(^|\.)youtube\.com$/.test(host) || /(^|\.)youtu\.be$/.test(host);
     if (isYt) {
       let id = '';
-      if (host.includes('youtu.be')) {
-        id = u.pathname.split('/')[1] || '';
-      } else if (u.searchParams.get('v')) {
-        id = u.searchParams.get('v');
-      } else if (path.startsWith('/shorts/')) {
-        id = path.split('/')[2] || '';
-      } else if (path.startsWith('/embed/')) {
-        id = path.split('/')[2] || '';
-      }
-      if (id) {
-        return {
-          type: 'youtube',
-          src: `https://www.youtube.com/embed/${id}?rel=0&modestbranding=1&playsinline=1`
-        };
-      }
+      if (host.includes('youtu.be')) id = u.pathname.split('/')[1] || '';
+      else if (u.searchParams.get('v')) id = u.searchParams.get('v');
+      else if (path.startsWith('/shorts/')) id = path.split('/')[2] || '';
+      else if (path.startsWith('/embed/')) id = path.split('/')[2] || '';
+      if (id) return { type:'youtube', src:`https://www.youtube.com/embed/${id}?rel=0&modestbranding=1&playsinline=1` };
     }
+    return { type:'unknown', href:u.href };
+  } catch { return { type:'unknown', href:raw }; }
+}
 
-    return { type: 'unknown', href: u.href };
-  } catch {
-    return { type: 'unknown', href: raw };
+/* ====== UI: ヘッダー高さをCSS変数に反映（1画面=1投稿のため） ====== */
+function updateHeaderHeight(){
+  const hh = $('#appHeader')?.offsetHeight || 64;
+  document.documentElement.style.setProperty('--header-h', hh + 'px');
+}
+
+/* ====== Local & Cloud ストレージ切替 ====== */
+let db = null;       // Firestore
+let unsubFeed = null;
+
+function cloudAvailable(){ return FIREBASE_CONFIG && FIREBASE_CONFIG.apiKey; }
+
+function initCloud(){
+  if(!cloudAvailable()){ alert('Firebase設定が未入力です。app.js の FIREBASE_CONFIG を埋めてください。'); $('#cloudToggle').checked=false; state.cloud=false; save(); return; }
+  if(!firebase.apps.length){ firebase.initializeApp(FIREBASE_CONFIG); }
+  db = firebase.firestore();
+}
+
+async function cloudAddPost(p){
+  await db.collection('posts').add({
+    ...p,
+    space: state.space,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp()
+  });
+}
+async function cloudToggleLike(postId){
+  // likes は display name の配列
+  const me = state.currentUser;
+  const ref = db.collection('posts').doc(postId);
+  const snap = await ref.get();
+  if(!snap.exists) return;
+  const data = snap.data();
+  const has = (data.likes||[]).includes(me);
+  await ref.update({
+    likes: has ? firebase.firestore.FieldValue.arrayRemove(me)
+               : firebase.firestore.FieldValue.arrayUnion(me)
+  });
+}
+async function cloudRepost(post){
+  const {id, ...rest} = post;
+  await cloudAddPost({ ...rest, sourceId: id, user: state.currentUser || '匿名' });
+}
+async function cloudRequestTalk(other){
+  const now = firebase.firestore.FieldValue.serverTimestamp();
+  // 自分→相手を登録
+  await db.collection('talk_requests').add({ from:state.currentUser, to:other, at:now, space:state.space });
+  // 相手→自分があるか確認
+  const q = await db.collection('talk_requests')
+    .where('space','==',state.space).where('from','==',other).where('to','==',state.currentUser).limit(1).get();
+  if(!q.empty){
+    await db.collection('matches').add({ a:state.currentUser, b:other, at:now, space:state.space });
+    alert('🎉 マッチ成立！「マッチ一覧」を確認してください');
+  } else {
+    alert('送信しました。相手も押すとマッチします');
   }
 }
+async function cloudOpenMatches(){
+  const box = $('#matchList'); box.innerHTML='';
+  const me = state.currentUser;
+  const q = await db.collection('matches')
+    .where('space','==',state.space)
+    .where('a','in',[me]).get().catch(()=>null);
+  const q2 = await db.collection('matches')
+    .where('space','==',state.space)
+    .where('b','in',[me]).get().catch(()=>null);
 
-/* ====== ユーザー ====== */
-function setUser(name){
-  state.currentUser = (name||'').trim();
-  save();
-  $('#usernameInput').value = state.currentUser;
-  render();
+  const docs = [...(q?.docs||[]), ...(q2?.docs||[])];
+  if(docs.length===0){ box.appendChild(h('div',{class:'note'},'まだマッチはありません。')); $('#matchDialog').showModal(); return; }
+  docs.sort((a,b)=> (b.data().at?.seconds||0)-(a.data().at?.seconds||0))
+      .forEach(d=>{
+        const m=d.data();
+        box.appendChild(
+          h('div',{class:'row'},
+            avatar(m.a), h('div',{}, m.a),
+            h('div',{class:'note'},' ↔ '),
+            avatar(m.b), h('div',{}, m.b),
+            h('div',{class:'spacer'}),
+            h('span',{class:'pill'}, m.at?.toDate?.().toLocaleString() || '')
+          )
+        );
+      });
+  $('#matchDialog').showModal();
 }
 
-/* ====== 投稿CRUD ====== */
-function addPost(o){
-  const p = {
-    id: uid(),
-    type: o.type,
-    videoUrl: o.videoUrl || '',
-    text: o.text || '',
-    user: state.currentUser || '匿名',
-    game: o.game || '',
-    tags: o.tags || '',
-    note: o.note || '',
-    createdAt: Date.now(),
-    likes: [],
-    sourceId: o.sourceId || null
+/* ====== Local 処理（従来） ====== */
+function localAddPost(obj){
+  const post = {
+    id: uid(), type: obj.type, videoUrl: obj.videoUrl || '', text: obj.text || '',
+    user: state.currentUser || '匿名', game: obj.game || '', tags: obj.tags || '', note: obj.note || '',
+    createdAt: Date.now(), likes: [], sourceId: obj.sourceId || null
   };
-  state.posts.unshift(p); save(); render();
+  state.posts.unshift(post); save(); render();
 }
-function toggleLike(pid){
-  if(needUser()) return;
+function localToggleLike(pid){
   const p = state.posts.find(x=>x.id===pid); if(!p) return;
   const i = p.likes.indexOf(state.currentUser);
   if(i>=0) p.likes.splice(i,1); else p.likes.push(state.currentUser);
   save(); rerenderPost(pid);
 }
-function repost(pid){
-  if(needUser()) return;
+function localRepost(pid){
   const s = state.posts.find(x=>x.id===pid); if(!s) return;
-  addPost({ type:s.type, videoUrl:s.videoUrl, text:s.text, game:s.game, tags:s.tags, note:`Repost by ${state.currentUser}`, sourceId:s.id });
+  localAddPost({ type:s.type, videoUrl:s.videoUrl, text:s.text, game:s.game, tags:s.tags, note:`Repost by ${state.currentUser}`, sourceId:s.id });
 }
-function requestTalk(other){
-  if(needUser()) return;
-  if(other===state.currentUser){ alert('自分の投稿には送れません'); return; }
+function localRequestTalk(other){
   const opp = state.talkRequests.some(r=> r.from===other && r.to===state.currentUser);
   if(!state.talkRequests.some(r=> r.from===state.currentUser && r.to===other)){
-    state.talkRequests.push({from:state.currentUser, to:other, at:Date.now()});
+    state.talkRequests.push({from:state.currentUser, to:other, at:Date.now(), space:state.space});
   }
   if(opp){
     const exists = state.matches.some(m => (m.a===state.currentUser&&m.b===other)||(m.a===other&&m.b===state.currentUser));
-    if(!exists) state.matches.push({a:state.currentUser, b:other, at:Date.now()});
+    if(!exists) state.matches.push({a:state.currentUser, b:other, at:Date.now(), space:state.space});
     save(); render(); alert('🎉 マッチ成立！「マッチ一覧」を確認してください');
-  } else {
-    save(); alert('送信しました。相手も押すとマッチします');
-  }
+  } else { save(); alert('送信しました。相手も押すとマッチします'); }
+}
+function localOpenMatches(){
+  const box = $('#matchList'); box.innerHTML='';
+  const mine = state.matches.filter(m=> m.space===state.space && (m.a===state.currentUser||m.b===state.currentUser))
+               .sort((a,b)=> b.at-a.at);
+  if(mine.length===0){ box.appendChild(h('div',{class:'note'},'まだマッチはありません。')); $('#matchDialog').showModal(); return; }
+  mine.forEach(m=>{
+    box.appendChild(h('div',{class:'row'},
+      avatar(m.a), h('div',{}, m.a),
+      h('div',{class:'note'},' ↔ '),
+      avatar(m.b), h('div',{}, m.b),
+      h('div',{class:'spacer'}), h('span',{class:'pill'}, new Date(m.at).toLocaleString())
+    ));
+  });
+  $('#matchDialog').showModal();
 }
 
-/* ====== ダイアログ ====== */
-function openLikes(pid){
-  const p = state.posts.find(x=>x.id===pid); if(!p) return;
-  const list = $('#likesList'); list.innerHTML = '';
-  if(p.likes.length===0){
-    list.appendChild(h('div',{class:'note'}, 'まだ誰もいいねしていません。'));
-  } else {
-    p.likes.forEach(name => list.appendChild(h('div',{class:'row'}, avatar(name), h('div',{}, name))));
-  }
-  $('#likesDialog').showModal();
+/* ====== 共通インターフェース ====== */
+async function addPost(o){ needUser(); if(state.cloud){ await cloudAddPost(packPostForCloud(o)); } else { localAddPost(o); } }
+function packPostForCloud(o){ return { type:o.type, videoUrl:o.videoUrl||'', text:o.text||'', user:state.currentUser||'匿名', game:o.game||'', tags:o.tags||'', note:o.note||'', likes:[], sourceId:o.sourceId||null }; }
+async function toggleLike(pid,isCloudId=false){ if(state.cloud){ await cloudToggleLike(pid); } else { localToggleLike(pid); } }
+async function repost(pidOrObj){
+  if(state.cloud){
+    // cloudでは pid=cloudDocId が来るので先に取得
+    const doc = await db.collection('posts').doc(pidOrObj).get();
+    if(doc.exists){ await cloudRepost({ id:doc.id, ...doc.data() }); }
+  } else { localRepost(pidOrObj); }
 }
-function openMatches(){
-  const box = $('#matchList'); box.innerHTML = '';
-  if(state.matches.length===0){
-    box.appendChild(h('div',{class:'note'}, 'まだマッチはありません。'));
+async function requestTalk(user){ if(state.cloud){ await cloudRequestTalk(user); } else { localRequestTalk(user); } }
+function openMatches(){ if(state.cloud){ cloudOpenMatches(); } else { localOpenMatches(); } }
+
+/* ====== フィード購読（Cloud/Local） ====== */
+function subscribeFeed(){
+  if(unsubFeed){ unsubFeed(); unsubFeed=null; }
+  if(state.cloud){
+    unsubFeed = db.collection('posts').where('space','==',state.space).orderBy('createdAt','desc')
+      .onSnapshot(snap=>{
+        const arr = [];
+        snap.forEach(d=>{
+          const x = d.data();
+          arr.push({
+            id: d.id,                   // cloudではdocIdをidに使う
+            type:x.type, videoUrl:x.videoUrl||'', text:x.text||'',
+            user:x.user||'匿名', game:x.game||'', tags:x.tags||'', note:x.note||'',
+            createdAt: x.createdAt?.toMillis?.() || Date.now(),
+            likes: x.likes || [],
+            sourceId: x.sourceId || null,
+            _cloud: true
+          });
+        });
+        state.posts = arr; save(); render();
+      });
   } else {
-    state.matches.sort((a,b)=>b.at-a.at).forEach(m=>{
-      box.appendChild(
-        h('div',{class:'row'},
-          avatar(m.a), h('div',{}, m.a),
-          h('div',{class:'note'}, ' ↔ '),
-          avatar(m.b), h('div',{}, m.b),
-          h('div',{class:'spacer'}), h('span',{class:'pill'}, new Date(m.at).toLocaleString())
-        )
-      );
-    });
+    // Localは都度 render でOK
+    render();
   }
-  $('#matchDialog').showModal();
 }
 
 /* ====== レンダリング ====== */
@@ -173,52 +246,41 @@ function renderPost(p){
     h('span',{class:'pill'}, p.tags || '')
   );
 
-  let content;
+  // コンテンツ（動画/埋め込み/テキスト）を“高さ1fr枠”に中央配置
+  let node;
   if (p.type === 'video') {
     const info = classifyMedia(p.videoUrl);
-    let node;
-
     if (info.type === 'file') {
-      // 直リンク動画: <video> 再生
-      const vid = h('video', { class: 'video', playsinline: '', muted: '', controls: '', src: info.href });
-      const io = new IntersectionObserver(entries => {
-        entries.forEach(e => { if (e.isIntersecting) { vid.play().catch(()=>{}); } else { vid.pause(); } });
-      }, { threshold: .6, root: $('#feed') });
-      setTimeout(() => io.observe(vid), 0);
+      const vid = h('video', { class:'video', playsinline:'', muted:'', controls:'', src:info.href });
+      const io = new IntersectionObserver(entries=>{
+        entries.forEach(e=>{ if(e.isIntersecting){ vid.play().catch(()=>{}); } else { vid.pause(); } });
+      }, {threshold:.6, root:$('#feed')});
+      setTimeout(()=> io.observe(vid), 0);
       node = vid;
     } else if (info.type === 'youtube') {
-      // YouTube 埋め込み
       node = h('iframe', {
-        class: 'video',
-        src: info.src,
-        title: 'YouTube video',
-        allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share',
-        referrerpolicy: 'no-referrer-when-downgrade',
-        allowfullscreen: ''
+        class:'iframe', src:info.src, title:'YouTube',
+        allow:'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share',
+        referrerpolicy:'no-referrer-when-downgrade', allowfullscreen:''
       });
-    } else if (info.type === 'blocked' && info.reason === 'mixed') {
-      node = h('div', { class: 'text-box' },
-        'このURLは http なので https ページではブロックされます。https の動画URLを使うか、YouTube 埋め込みにしてください。 ',
-        h('a', { href: info.href, target: '_blank', rel: 'noopener' }, '外部で開く')
-      );
+    } else if (info.type==='blocked' && info.reason==='mixed') {
+      node = h('div',{class:'text-box'}, 'http 動画は https ページでブロックされます。https の直リンクまたはYouTubeを使用してください。');
     } else {
-      node = h('div', { class: 'text-box' },
-        'このURLは <video> で再生できない形式（ページURL/HLS 等）の可能性があります。直リンクの mp4/webm を使うか、YouTube のURLを貼ってください（自動で埋め込みに切替）。 ',
-        h('a', { href: info.href, target: '_blank', rel: 'noopener' }, '外部で開く')
-      );
+      node = h('div',{class:'text-box'}, '再生不可のURL形式です。直リンク mp4/webm か YouTube を指定してください。');
     }
-    content = h('div', { class: 'video-wrap' }, node);
   } else {
-    content = h('div',{class:'text-wrap'}, h('div',{class:'text-box'}, p.text || '(テキストなし)'));
+    node = h('div',{class:'text-box'}, p.text || '(テキストなし)');
   }
 
+  const content = h('div',{class:'content'}, h('div',{class:'media'}, node));
+
   const likesChips = h('div',{},
-    ...(p.likes.slice(0,8).map(name => h('span',{class:'chip'}, '♥ ', name))),
-    p.likes.length>8 ? h('span',{class:'chip'}, `+${p.likes.length-8}`) : null
+    ...(p.likes.slice(0,6).map(name => h('span',{class:'chip'}, '♥ ', name))),
+    p.likes.length>6 ? h('span',{class:'chip'}, `+${p.likes.length-6}`) : null
   );
 
   const actions = h('div',{class:'actions'},
-    h('button',{onclick:()=>toggleLike(p.id)}, `♥ いいね（${p.likes.length}）`),
+    h('button',{onclick:()=>toggleLike(p.id, !!p._cloud)}, `♥ いいね（${p.likes.length}）`),
     h('button',{onclick:()=>openLikes(p.id)}, '👀 誰がいいね？'),
     h('button',{onclick:()=>repost(p.id)}, '🔁 リポスト'),
     h('button',{onclick:()=>requestTalk(p.user)}, '💬 話したい'),
@@ -226,8 +288,12 @@ function renderPost(p){
     p.sourceId ? h('span',{class:'note'}, `Repost: ${p.sourceId}`) : null
   );
 
-  const card = h('div',{class:'card'}, head, content);
-  return h('article',{class:'post','data-post':p.id}, card, h('div',{class:'actions'}, likesChips), actions);
+  return h('article',{class:'post','data-post':p.id},
+    head,
+    content,
+    h('div',{class:'actions'}, likesChips),
+    actions
+  );
 }
 
 function rerenderPost(pid){
@@ -238,71 +304,63 @@ function rerenderPost(pid){
 
 function render(){
   $('#usernameInput').value = state.currentUser || '';
+  $('#spaceInput').value = state.space || 'public';
+  $('#cloudToggle').checked = !!state.cloud;
+
   const feed = $('#feed'); feed.innerHTML = '';
   if(state.posts.length===0){
     feed.appendChild(
-      h('article',{class:'post'},
-        h('div',{class:'card'}, h('div',{class:'note'}, '投稿がありません。上のフォームから作成、または「サンプル投入」を押してください。'))
+      h('article',{class:'post'}, h('div',{class:'post-head'}, h('div',{class:'note'},'上のフォームから作成、または「サンプル投入」を押してください。')),
+        h('div',{class:'content'}, h('div',{class:'media'}, h('div',{class:'text-box'},'投稿がありません。'))),
+        h('div',{class:'actions'}, h('span',{class:'note'}, state.cloud?'Cloud同期中':'ローカル保存中'))
       )
     );
-    ensurePageObserver(); // ページャ（空でも初期化）
+    ensurePageObserver();
     return;
   }
   state.posts.forEach(p => feed.appendChild(renderPost(p)));
   ensurePageObserver();
 }
 
-/* ====== TikTok風 ページング（1スワイプ=1枚送り） ====== */
-let pageIO = null;          // 現在のページを検出するIntersectionObserver
-let currentIndex = 0;       // 表示中の.postのインデックス
-let pageLock = false;       // 連打防止
-
+/* ====== TikTok風 ページング（1スワイプ=1カード） ====== */
+let pageIO = null, currentIndex = 0, pageLock = false;
 function getPosts(){ return Array.from($('#feed').querySelectorAll('.post')); }
 function clamp(n,min,max){ return Math.max(min, Math.min(max, n)); }
-
 function goTo(index){
   const posts = getPosts(); if(posts.length===0) return;
   const i = clamp(index, 0, posts.length-1);
   pageLock = true;
   posts[i].scrollIntoView({behavior:'smooth', block:'start'});
-  setTimeout(()=>{ pageLock=false; }, 420);
+  setTimeout(()=>{ pageLock=false; }, 380);
 }
-
 function ensurePageObserver(){
   if(pageIO) pageIO.disconnect();
   const feed = $('#feed');
   const posts = getPosts();
-  // しきい値60%で「今」見ているカードを更新
   pageIO = new IntersectionObserver(entries=>{
-    // 最も比率の高い要素を採用
-    const visible = entries
-      .filter(e=>e.isIntersecting)
-      .sort((a,b)=>b.intersectionRatio - a.intersectionRatio)[0];
-    if(visible){
-      currentIndex = posts.indexOf(visible.target);
-    }
+    const visible = entries.filter(e=>e.isIntersecting).sort((a,b)=>b.intersectionRatio - a.intersectionRatio)[0];
+    if(visible){ currentIndex = posts.indexOf(visible.target); }
   }, {root:feed, threshold:[0.0,0.6,1.0]});
   posts.forEach(el=> pageIO.observe(el));
 }
 
-/* ====== 初期化 & 永続イベント（1回だけ登録） ====== */
+/* ====== 初期化 & イベント ====== */
 document.addEventListener('DOMContentLoaded', ()=>{
+  updateHeaderHeight();
+  window.addEventListener('resize', updateHeaderHeight);
+
   const params = new URLSearchParams(location.search);
   if(params.get('user')) setUser(params.get('user'));
 
-  // 種類の切替
+  // UIイベント
   $('#postType').addEventListener('change', e=>{
     const v = e.target.value;
     $('#videoFields').classList.toggle('hidden', v!=='video');
     $('#textFields').classList.toggle('hidden', v!=='text');
   });
 
-  // 投稿（ユーザー名未設定でも匿名で通す）
-  $('#createBtn').addEventListener('click', ()=>{
-    if(!state.currentUser){
-      setUser('匿名-' + Math.random().toString(36).slice(2,6));
-      alert('ユーザー名が未設定だったため、仮の名前「' + state.currentUser + '」で投稿します（右上から後で変更OK）');
-    }
+  $('#createBtn').addEventListener('click', async ()=>{
+    needUser();
     const type = $('#postType').value;
     const game = $('#gameInput').value.trim();
     const tags = $('#tagsInput').value.trim();
@@ -310,32 +368,28 @@ document.addEventListener('DOMContentLoaded', ()=>{
     if(type==='video'){
       const url = $('#videoUrl').value.trim();
       if(!url){ alert('動画URLを入力してください'); return; }
-      addPost({type:'video', videoUrl:url, game, tags, note});
-    }else{
+      await addPost({type:'video', videoUrl:url, game, tags, note});
+    } else {
       const text = $('#textContent').value.trim();
       if(!text){ alert('テキスト内容を入力してください'); return; }
-      addPost({type:'text', text, game, tags, note});
+      await addPost({type:'text', text, game, tags, note});
     }
-    // フォーム初期化
     $('#videoUrl').value=''; $('#textContent').value=''; $('#tagsInput').value=''; $('#noteInput').value='';
   });
 
-  // ユーザー保存
   $('#saveUserBtn').addEventListener('click', ()=>{
     const name = $('#usernameInput').value.trim();
     if(!name){ alert('ユーザー名を入力してください'); return; }
     setUser(name);
   });
 
-  // Export / Import
   $('#exportBtn').addEventListener('click', ()=>{
     const blob = new Blob([JSON.stringify(state, null, 2)], {type:'application/json'});
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = 'gamelink_export.json';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
+    const a = document.createElement('a'); a.href=url; a.download='gamelink_export.json';
+    document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
   });
+
   $('#importBtn').addEventListener('click', ()=>{
     const inp = document.createElement('input'); inp.type='file'; inp.accept='application/json';
     inp.onchange = (e)=>{
@@ -345,7 +399,7 @@ document.addEventListener('DOMContentLoaded', ()=>{
         try{
           const obj = JSON.parse(fr.result);
           if(!obj.posts || !Array.isArray(obj.posts)) throw new Error('形式が不正');
-          state = obj; save(); render(); alert('インポートしました');
+          state = obj; save(); subscribeFeed(); alert('インポートしました');
         }catch(err){ alert('読み込みに失敗：'+err.message); }
       };
       fr.readAsText(file);
@@ -353,46 +407,65 @@ document.addEventListener('DOMContentLoaded', ()=>{
     inp.click();
   });
 
-  // モーダル
   $('#likesClose').addEventListener('click', ()=> $('#likesDialog').close());
   $('#matchClose').addEventListener('click', ()=> $('#matchDialog').close());
   $('#matchBtn').addEventListener('click', openMatches);
 
-  /* === TikTok風：スワイプ/ホイール/キーで1枚送り === */
+  // Cloud トグル & スペースコード
+  $('#cloudToggle').addEventListener('change', ()=>{
+    const on = $('#cloudToggle').checked;
+    state.cloud = on;
+    if(on){ initCloud(); }
+    save(); subscribeFeed();
+  });
+  $('#spaceInput').addEventListener('change', ()=>{
+    state.space = $('#spaceInput').value.trim() || 'public';
+    save(); subscribeFeed();
+  });
+
+  // サンプル投入（Cloud時はCloudへ、Local時はLocalへ）
+  $('#seedBtn').addEventListener('click', async ()=>{
+    if(!state.currentUser) setUser('Kouta');
+    const samples = [
+      {type:'video', videoUrl:'https://www.w3schools.com/html/mov_bbb.mp4', game:'VALORANT', tags:'#デュオ募集', note:'夜22時〜', text:''},
+      {type:'text',  text:'LoL初心者です。サポ専。楽しくできる方！', game:'LoL', tags:'#初心者歓迎', note:'VC可'},
+      {type:'video', videoUrl:'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4', game:'APEX', tags:'#ランク', note:'カジュアルOK', text:''}
+    ];
+    for(const s of samples){ await addPost(s); }
+  });
+
+  // スワイプ/ホイール/キーで1枚送り
   const feed = $('#feed');
-
-  // マウスホイール（1操作=1ページ）
   feed.addEventListener('wheel', (e)=>{
-    if(pageLock) { e.preventDefault(); return; }
-    if(isFormTarget(e.target)) return; // 入力欄は素通し
-    const dy = e.deltaY;
-    if(Math.abs(dy) < 25) return; // 微小は無視
+    if(Math.abs(e.deltaY) < 25) return;
     e.preventDefault();
-    if(dy > 0) goTo(currentIndex+1); else goTo(currentIndex-1);
+    if(e.deltaY>0) goTo(currentIndex+1); else goTo(currentIndex-1);
   }, {passive:false});
-
-  // タッチ（上スワイプ=次、下=前）
-  let touchStartY = null;
-  feed.addEventListener('touchstart', (e)=>{
-    if(isFormTarget(e.target)) return;
-    touchStartY = e.touches[0].clientY;
+  let touchY=null;
+  feed.addEventListener('touchstart', e=>{ touchY=e.touches[0].clientY; }, {passive:true});
+  feed.addEventListener('touchend', e=>{
+    if(touchY==null) return;
+    const dy = e.changedTouches[0].clientY - touchY; touchY=null;
+    if(Math.abs(dy)>50){ if(dy<0) goTo(currentIndex+1); else goTo(currentIndex-1); }
   }, {passive:true});
-  feed.addEventListener('touchend', (e)=>{
-    if(touchStartY==null || isFormTarget(e.target)) return;
-    const dy = e.changedTouches[0].clientY - touchStartY;
-    touchStartY = null;
-    const TH = 50; // スワイプ判定しきい値
-    if(Math.abs(dy) > TH){
-      if(dy < 0) goTo(currentIndex+1); else goTo(currentIndex-1);
-    }
-  }, {passive:true});
-
-  // キーボード（j/↓/PgDn:次、k/↑/PgUp:前）
-  document.addEventListener('keydown', (e)=>{
-    if(isFormTarget(e.target)) return;
+  document.addEventListener('keydown', e=>{
     if(['ArrowDown','PageDown','j','J'].includes(e.key)){ e.preventDefault(); goTo(currentIndex+1); }
     if(['ArrowUp','PageUp','k','K'].includes(e.key)){ e.preventDefault(); goTo(currentIndex-1); }
   });
 
-  render();
+  // 初期レンダリング
+  $('#cloudToggle').checked = !!state.cloud;
+  if(state.cloud){ initCloud(); }
+  subscribeFeed();
 });
+
+/* ============ ユーティリティ（ユーザー/いいね一覧/他） ============ */
+function setUser(name){ state.currentUser=(name||'').trim(); save(); $('#usernameInput').value=state.currentUser; render(); }
+function openLikes(pid){
+  const isCloud = state.cloud;
+  const p = state.posts.find(x=>x.id===pid); if(!p){ return; }
+  const list = $('#likesList'); list.innerHTML='';
+  (p.likes||[]).forEach(name=> list.appendChild(h('div',{class:'row'}, avatar(name), h('div',{}, name))));
+  if((p.likes||[]).length===0) list.appendChild(h('div',{class:'note'},'まだ誰もいいねしていません。'));
+  $('#likesDialog').showModal();
+}

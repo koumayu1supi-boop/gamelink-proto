@@ -3,25 +3,34 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>GameLink — 超シンプル版</title>
+<title>GameLink — クラウド同期つきプロト</title>
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-<header>
+<header id="appHeader">
   <div class="wrap">
     <div class="row">
-      <h1>🎮 GameLink（ローカル試作）</h1>
-      <span class="pill">Vanilla JS / LocalStorage</span>
+      <h1>🎮 GameLink（試作）</h1>
+      <span class="pill">Vanilla JS / LocalStorage + Cloud(任意)</span>
       <div class="spacer"></div>
-      <input id="usernameInput" type="text" placeholder="ユーザー名（例：Kouta）" style="max-width:180px">
+
+      <!-- Cloud Sync トグルとスペースコード -->
+      <label class="pill" style="display:flex;align-items:center;gap:6px;">
+        <input id="cloudToggle" type="checkbox" />
+        Cloud Sync
+      </label>
+      <input id="spaceInput" type="text" placeholder="スペースコード（例：public）" style="max-width:180px">
+
+      <!-- ユーザー名 -->
+      <input id="usernameInput" type="text" placeholder="ユーザー名（例：Kouta）" style="max-width:160px">
       <button id="saveUserBtn" class="primary">保存</button>
       <button id="matchBtn">マッチ一覧</button>
       <button id="exportBtn" title="JSONを書き出し">Export</button>
       <button id="importBtn" title="JSONを読み込み">Import</button>
-      <button id="seedBtn" class="accent" title="サンプル投稿を入れる">サンプル投入</button>
+      <button id="seedBtn" class="accent">サンプル投入</button>
     </div>
     <div class="row">
-      <div class="note">※この試作は同じブラウザ内に保存されます。共有はExport/Importで。</div>
+      <div class="note">※Cloud SyncをONにすると、同じスペースコードの端末間で投稿が同期されます（Firestore）。</div>
     </div>
   </div>
 </header>
@@ -50,9 +59,9 @@
         </div>
 
         <div id="videoFields" class="grid">
-          <label>動画URL（mp4）</label>
-          <input id="videoUrl" type="url" placeholder="例：https://www.w3schools.com/html/mov_bbb.mp4">
-          <div class="note">※ミュート自動再生。再生できないURLは他を試してください。</div>
+          <label>動画URL（mp4 直リンク or YouTube）</label>
+          <input id="videoUrl" type="url" placeholder="例：https://www.w3schools.com/html/mov_bbb.mp4  または  https://youtu.be/xxxx">
+          <div class="note">※YouTubeは自動埋め込み / 直リンク以外や http は再生不可になることがあります。</div>
         </div>
 
         <div id="textFields" class="grid hidden">
@@ -79,8 +88,8 @@
   </section>
 </main>
 
-<!-- フィード（縦スワイプで1投稿ずつ） -->
-<section id="feed" class="feed"></section>
+<!-- フィード（1画面＝1投稿で綺麗に収まる） -->
+<section id="feed" class="feed" aria-label="feed"></section>
 
 <!-- いいね一覧モーダル -->
 <dialog id="likesDialog">
@@ -100,6 +109,9 @@
   </div>
 </dialog>
 
+<!-- Firebase（入れたままでOK。設定未入力でもローカル動作） -->
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="./app.js" defer></script>
 </body>
 </html>

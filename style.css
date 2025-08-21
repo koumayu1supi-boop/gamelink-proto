@@ -1,5 +1,7 @@
 :root{
-  --bg:#0f1115;--card:#171a21;--text:#e9eef5;--muted:#9aa4b2;--line:#242a3a;--chip:#1a2030
+  --bg:#0f1115;--card:#171a21;--text:#e9eef5;--muted:#9aa4b2;--line:#242a3a;--chip:#1a2030;
+  --header-h: 64px;           /* JSで実高さを代入 */
+  --post-h: calc(100vh - var(--header-h));
 }
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans JP","Yu Gothic",sans-serif;background:var(--bg);color:var(--text)}
@@ -22,35 +24,65 @@ button.accent{background:#0b2a36}
 .compose{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .hidden{display:none}
 
-/* フィード（Shorts風：1画面=1投稿） */
+/* フィード：1投稿=1画面（ヘッダーを除く） */
 .feed{
-  height:100vh;
+  height: var(--post-h);
   overflow-y:auto;
   scroll-snap-type:y mandatory;
-  scroll-snap-stop:always;      /* 1枚ずつ止まる */
-  overscroll-behavior:contain;  /* 端でのバウンス抑制 */
-  scrollbar-width:none;         /* Firefox */
+  scroll-snap-stop:always;
+  overscroll-behavior:contain;
+  scrollbar-width:none;
 }
-.feed::-webkit-scrollbar{display:none} /* Chrome/Safari系 */
+.feed::-webkit-scrollbar{display:none}
 
+/* 各投稿は“ヘッダー以外の画面ちょうど” */
 .post{
+  height: var(--post-h);
   scroll-snap-align:start;
-  min-height:100vh;
   display:grid;
-  grid-template-rows:1fr auto;
-  border-bottom:1px solid var(--line)
+  grid-template-rows: auto 1fr auto;   /* ヘッダー/コンテンツ/アクション */
+  border-bottom:1px solid var(--line);
+  padding:8px 0;
 }
-.post-head{display:flex;align-items:center;gap:8px;padding:8px}
+
+/* 投稿ヘッダー */
+.post-head{display:flex;align-items:center;gap:8px;padding:8px 12px}
 .avatar{width:32px;height:32px;border-radius:50%;background:#1f2433;color:#cde6ff;display:grid;place-items:center;border:1px solid var(--line);font-size:12px}
 .user{font-weight:600}
 .time{font-size:12px;color:var(--muted)}
-.video-wrap,.text-wrap{display:grid;place-items:center;padding:8px}
-.video{width:100%;max-height:70vh;background:#000;border:1px solid var(--line);border-radius:12px}
-.text-box{width:100%;padding:16px;background:#111624;border:1px solid var(--line);border-radius:12px;font-size:18px;line-height:1.6}
-.actions{display:flex;gap:8px;align-items:center;padding:8px}
+
+/* コンテンツ領域は“残り全部”で中央に配置 */
+.content{
+  min-height:0;                 /* 1fr領域で溢れ防止 */
+  display:flex; align-items:center; justify-content:center;
+  padding:8px 12px;
+}
+.media{
+  width:100%;
+  height:100%;
+  display:flex; align-items:center; justify-content:center;
+}
+.video, .iframe{
+  max-height:100%; max-width:100%;
+  width:100%;
+  background:#000; border:1px solid var(--line); border-radius:12px;
+}
+.text-box{
+  width:100%; max-height:100%;
+  overflow:auto;
+  padding:16px;background:#111624;border:1px solid var(--line);border-radius:12px;font-size:18px;line-height:1.6
+}
+
+/* アクション行は常に下に固定される */
+.actions{display:flex;gap:8px;align-items:center;padding:8px 12px}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;background:var(--chip);border:1px solid var(--line);border-radius:999px;font-size:12px;color:#bcd}
 
 /* モーダル */
 dialog{border:none;border-radius:12px;background:#101521;color:var(--text);max-width:520px;width:92vw}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 .modal{display:grid;gap:10px;padding:14px}
+
+/* 小さな端末でのフォーム2列落ち対策 */
+@media (max-width:640px){
+  .compose{grid-template-columns:1fr}
+}

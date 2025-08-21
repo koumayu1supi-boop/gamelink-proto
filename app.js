@@ -37,6 +37,49 @@ function needUser(){
   }
   return false;
 }
+function isFormTarget(el){ return !!(el.closest && el.closest('input,textarea,select,button,dialog')); }
+
+/* ===== メディアURLの分類（直リンク or YouTube 埋め込み） ===== */
+function classifyMedia(raw) {
+  try {
+    const u = new URL(raw, location.href);
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+
+    // 直リンク動画（mp4/webm/ogg）
+    if (/\.(mp4|webm|ogg|ogv)(\?.*)?$/.test(path)) {
+      if (location.protocol === 'https:' && u.protocol === 'http:') {
+        return { type: 'blocked', reason: 'mixed', href: u.href };
+      }
+      return { type: 'file', href: u.href };
+    }
+
+    // YouTube（watch / youtu.be / shorts を embed に変換）
+    const isYt = /(^|\.)youtube\.com$/.test(host) || /(^|\.)youtu\.be$/.test(host);
+    if (isYt) {
+      let id = '';
+      if (host.includes('youtu.be')) {
+        id = u.pathname.split('/')[1] || '';
+      } else if (u.searchParams.get('v')) {
+        id = u.searchParams.get('v');
+      } else if (path.startsWith('/shorts/')) {
+        id = path.split('/')[2] || '';
+      } else if (path.startsWith('/embed/')) {
+        id = path.split('/')[2] || '';
+      }
+      if (id) {
+        return {
+          type: 'youtube',
+          src: `https://www.youtube.com/embed/${id}?rel=0&modestbranding=1&playsinline=1`
+        };
+      }
+    }
+
+    return { type: 'unknown', href: u.href };
+  } catch {
+    return { type: 'unknown', href: raw };
+  }
+}
 
 /* ====== ユーザー ====== */
 function setUser(name){
@@ -131,14 +174,40 @@ function renderPost(p){
   );
 
   let content;
-  if(p.type==='video'){
-    const vid = h('video',{class:'video', playsinline:'', muted:'', controls:'', src:p.videoUrl});
-    const io = new IntersectionObserver(entries=>{
-      entries.forEach(e=>{ if(e.isIntersecting){ vid.play().catch(()=>{}); } else { vid.pause(); } });
-    }, {threshold:.6});
-    // observeは次フレームで
-    setTimeout(()=> io.observe(vid), 0);
-    content = h('div',{class:'video-wrap'}, vid);
+  if (p.type === 'video') {
+    const info = classifyMedia(p.videoUrl);
+    let node;
+
+    if (info.type === 'file') {
+      // 直リンク動画: <video> 再生
+      const vid = h('video', { class: 'video', playsinline: '', muted: '', controls: '', src: info.href });
+      const io = new IntersectionObserver(entries => {
+        entries.forEach(e => { if (e.isIntersecting) { vid.play().catch(()=>{}); } else { vid.pause(); } });
+      }, { threshold: .6, root: $('#feed') });
+      setTimeout(() => io.observe(vid), 0);
+      node = vid;
+    } else if (info.type === 'youtube') {
+      // YouTube 埋め込み
+      node = h('iframe', {
+        class: 'video',
+        src: info.src,
+        title: 'YouTube video',
+        allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share',
+        referrerpolicy: 'no-referrer-when-downgrade',
+        allowfullscreen: ''
+      });
+    } else if (info.type === 'blocked' && info.reason === 'mixed') {
+      node = h('div', { class: 'text-box' },
+        'このURLは http なので https ページではブロックされます。https の動画URLを使うか、YouTube 埋め込みにしてください。 ',
+        h('a', { href: info.href, target: '_blank', rel: 'noopener' }, '外部で開く')
+      );
+    } else {
+      node = h('div', { class: 'text-box' },
+        'このURLは <video> で再生できない形式（ページURL/HLS 等）の可能性があります。直リンクの mp4/webm を使うか、YouTube のURLを貼ってください（自動で埋め込みに切替）。 ',
+        h('a', { href: info.href, target: '_blank', rel: 'noopener' }, '外部で開く')
+      );
+    }
+    content = h('div', { class: 'video-wrap' }, node);
   } else {
     content = h('div',{class:'text-wrap'}, h('div',{class:'text-box'}, p.text || '(テキストなし)'));
   }
@@ -176,14 +245,48 @@ function render(){
         h('div',{class:'card'}, h('div',{class:'note'}, '投稿がありません。上のフォームから作成、または「サンプル投入」を押してください。'))
       )
     );
+    ensurePageObserver(); // ページャ（空でも初期化）
     return;
   }
   state.posts.forEach(p => feed.appendChild(renderPost(p)));
+  ensurePageObserver();
 }
 
-/* ====== 初期化 & イベント ====== */
+/* ====== TikTok風 ページング（1スワイプ=1枚送り） ====== */
+let pageIO = null;          // 現在のページを検出するIntersectionObserver
+let currentIndex = 0;       // 表示中の.postのインデックス
+let pageLock = false;       // 連打防止
+
+function getPosts(){ return Array.from($('#feed').querySelectorAll('.post')); }
+function clamp(n,min,max){ return Math.max(min, Math.min(max, n)); }
+
+function goTo(index){
+  const posts = getPosts(); if(posts.length===0) return;
+  const i = clamp(index, 0, posts.length-1);
+  pageLock = true;
+  posts[i].scrollIntoView({behavior:'smooth', block:'start'});
+  setTimeout(()=>{ pageLock=false; }, 420);
+}
+
+function ensurePageObserver(){
+  if(pageIO) pageIO.disconnect();
+  const feed = $('#feed');
+  const posts = getPosts();
+  // しきい値60%で「今」見ているカードを更新
+  pageIO = new IntersectionObserver(entries=>{
+    // 最も比率の高い要素を採用
+    const visible = entries
+      .filter(e=>e.isIntersecting)
+      .sort((a,b)=>b.intersectionRatio - a.intersectionRatio)[0];
+    if(visible){
+      currentIndex = posts.indexOf(visible.target);
+    }
+  }, {root:feed, threshold:[0.0,0.6,1.0]});
+  posts.forEach(el=> pageIO.observe(el));
+}
+
+/* ====== 初期化 & 永続イベント（1回だけ登録） ====== */
 document.addEventListener('DOMContentLoaded', ()=>{
-  // URL ?user=foo で開いたら適用（デモ用途）
   const params = new URLSearchParams(location.search);
   if(params.get('user')) setUser(params.get('user'));
 
@@ -194,9 +297,12 @@ document.addEventListener('DOMContentLoaded', ()=>{
     $('#textFields').classList.toggle('hidden', v!=='text');
   });
 
-  // 投稿
+  // 投稿（ユーザー名未設定でも匿名で通す）
   $('#createBtn').addEventListener('click', ()=>{
-    if(needUser()) return;
+    if(!state.currentUser){
+      setUser('匿名-' + Math.random().toString(36).slice(2,6));
+      alert('ユーザー名が未設定だったため、仮の名前「' + state.currentUser + '」で投稿します（右上から後で変更OK）');
+    }
     const type = $('#postType').value;
     const game = $('#gameInput').value.trim();
     const tags = $('#tagsInput').value.trim();
@@ -221,7 +327,7 @@ document.addEventListener('DOMContentLoaded', ()=>{
     setUser(name);
   });
 
-  // Export
+  // Export / Import
   $('#exportBtn').addEventListener('click', ()=>{
     const blob = new Blob([JSON.stringify(state, null, 2)], {type:'application/json'});
     const url = URL.createObjectURL(blob);
@@ -230,8 +336,6 @@ document.addEventListener('DOMContentLoaded', ()=>{
     document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
   });
-
-  // Import
   $('#importBtn').addEventListener('click', ()=>{
     const inp = document.createElement('input'); inp.type='file'; inp.accept='application/json';
     inp.onchange = (e)=>{
@@ -254,23 +358,40 @@ document.addEventListener('DOMContentLoaded', ()=>{
   $('#matchClose').addEventListener('click', ()=> $('#matchDialog').close());
   $('#matchBtn').addEventListener('click', openMatches);
 
-  // サンプル投入
-  $('#seedBtn').addEventListener('click', ()=>{
-    if(!state.currentUser) setUser('Kouta');
-    const samples = [
-      {type:'video', videoUrl:'https://www.w3schools.com/html/mov_bbb.mp4', game:'VALORANT', tags:'#デュオ募集', note:'夜22時〜', user:'Aki'},
-      {type:'text', text:'LoL初心者です。サポ専。楽しくできる方！', game:'LoL', tags:'#初心者歓迎', note:'VC可', user:'Mina'},
-      {type:'video', videoUrl:'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4', game:'APEX', tags:'#ランク', note:'カジュアルもOK', user:'Tomo'}
-    ];
-    samples.reverse().forEach(s=>{
-      state.posts.unshift({
-        id: uid(), type:s.type, videoUrl:s.videoUrl||'', text:s.text||'',
-        user: s.user, game:s.game||'', tags:s.tags||'', note:s.note||'',
-        createdAt: Date.now()-Math.floor(Math.random()*3600_000),
-        likes:[], sourceId:null
-      });
-    });
-    save(); render();
+  /* === TikTok風：スワイプ/ホイール/キーで1枚送り === */
+  const feed = $('#feed');
+
+  // マウスホイール（1操作=1ページ）
+  feed.addEventListener('wheel', (e)=>{
+    if(pageLock) { e.preventDefault(); return; }
+    if(isFormTarget(e.target)) return; // 入力欄は素通し
+    const dy = e.deltaY;
+    if(Math.abs(dy) < 25) return; // 微小は無視
+    e.preventDefault();
+    if(dy > 0) goTo(currentIndex+1); else goTo(currentIndex-1);
+  }, {passive:false});
+
+  // タッチ（上スワイプ=次、下=前）
+  let touchStartY = null;
+  feed.addEventListener('touchstart', (e)=>{
+    if(isFormTarget(e.target)) return;
+    touchStartY = e.touches[0].clientY;
+  }, {passive:true});
+  feed.addEventListener('touchend', (e)=>{
+    if(touchStartY==null || isFormTarget(e.target)) return;
+    const dy = e.changedTouches[0].clientY - touchStartY;
+    touchStartY = null;
+    const TH = 50; // スワイプ判定しきい値
+    if(Math.abs(dy) > TH){
+      if(dy < 0) goTo(currentIndex+1); else goTo(currentIndex-1);
+    }
+  }, {passive:true});
+
+  // キーボード（j/↓/PgDn:次、k/↑/PgUp:前）
+  document.addEventListener('keydown', (e)=>{
+    if(isFormTarget(e.target)) return;
+    if(['ArrowDown','PageDown','j','J'].includes(e.key)){ e.preventDefault(); goTo(currentIndex+1); }
+    if(['ArrowUp','PageUp','k','K'].includes(e.key)){ e.preventDefault(); goTo(currentIndex-1); }
   });
 
   render();

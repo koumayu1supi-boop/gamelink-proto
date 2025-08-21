@@ -22,9 +22,24 @@ button.accent{background:#0b2a36}
 .compose{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .hidden{display:none}
 
-/* フィード（Shorts風） */
-.feed{height:100vh;overflow-y:auto;scroll-snap-type:y mandatory}
-.post{scroll-snap-align:start;min-height:100vh;display:grid;grid-template-rows:1fr auto;border-bottom:1px solid var(--line)}
+/* フィード（Shorts風：1画面=1投稿） */
+.feed{
+  height:100vh;
+  overflow-y:auto;
+  scroll-snap-type:y mandatory;
+  scroll-snap-stop:always;      /* 1枚ずつ止まる */
+  overscroll-behavior:contain;  /* 端でのバウンス抑制 */
+  scrollbar-width:none;         /* Firefox */
+}
+.feed::-webkit-scrollbar{display:none} /* Chrome/Safari系 */
+
+.post{
+  scroll-snap-align:start;
+  min-height:100vh;
+  display:grid;
+  grid-template-rows:1fr auto;
+  border-bottom:1px solid var(--line)
+}
 .post-head{display:flex;align-items:center;gap:8px;padding:8px}
 .avatar{width:32px;height:32px;border-radius:50%;background:#1f2433;color:#cde6ff;display:grid;place-items:center;border:1px solid var(--line);font-size:12px}
 .user{font-weight:600}
